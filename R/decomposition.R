@@ -35,13 +35,15 @@ NULL
 #' matrix.
 #' 
 
-PCApermtest = function(mat = NULL, k = 1, 
-                       var_prop = NULL, 
+PCApermtest = function(mat = NULL, k = 1,
+                       var_prop = NULL,
                        var_prop_total = NULL,
-                       center = T, scale = T, 
+                       center = T, scale = T,
                        row_filtering_pval = 0.05,
-                       num_iter = 200, 
+                       num_iter = 200,
                        seed = 123124125,
+                       n_cores = 1,
+                       verbose = FALSE,
                        ...){
     # set the random seed 
     set.seed(seed = seed)
@@ -81,23 +83,17 @@ PCApermtest = function(mat = NULL, k = 1,
     }
     
     
-    # the permutation test 
-    # Preallocate memory for null_pc
-    null_pc <- matrix(0, nrow = nrow(mat) * num_iter, ncol = k)
-    
-    # Perform iterations
-    for(idx_iter in 1:num_iter){
-        # set.seed(idx_iter+500)
-        
-        null_tmp = apply(mat, 2, sample)
-        null_test = prcomp(null_tmp, center = center, scale. = scale)
-        
-        # Direct indexing to assign values
-        start_idx <- (idx_iter - 1) * nrow(mat) + 1
-        end_idx <- idx_iter * nrow(mat)
-        
-        null_pc[start_idx:end_idx, ] <- null_test$x[, 1:k, drop = F]
-    }
+    # the permutation test
+    if (verbose) message("  PCApermtest: running ", num_iter, " permutation iterations (n_cores=", n_cores, ")...")
+    perm_t <- system.time({
+        iter_results <- parallel::mclapply(seq_len(num_iter), function(idx_iter) {
+            null_tmp <- apply(mat, 2, sample)
+            null_test <- prcomp(null_tmp, center = center, scale. = scale)
+            null_test$x[, seq_len(k), drop = FALSE]
+        }, mc.cores = n_cores, mc.set.seed = TRUE)
+        null_pc <- do.call(rbind, iter_results)
+    })
+    if (verbose) message("  PCApermtest: permutation done in ", round(perm_t["elapsed"], 1), "s")
     
     #### after getting the null distribution we will now move on to pval calculation
     for(i in 1:ncol(null_pc)){
@@ -451,17 +447,19 @@ get_sig_genes_DEhclust = function(obj = NULL,
 #' @seealso [MultiCCA()]
 #' @return a list of MultiCCA results for each program identified.
 
-DEmultiCCA = function(mat_list = NULL, 
-                      penalty = FALSE, 
-                      standardize = FALSE, 
-                      max_k = 5, 
+DEmultiCCA = function(mat_list = NULL,
+                      penalty = FALSE,
+                      standardize = FALSE,
+                      max_k = 5,
                       cor_number = "all",
-                      mean_cor_thres = 0.2, 
+                      mean_cor_thres = 0.2,
                       flag_cor_num = T,
                       flag_loose = F,
                       pval_thres = 0.05,
                       cor_coef_thres = 0.6,
                       cor_coef_mean_thres = 0.3,
+                      n_cores = 1,
+                      verbose = FALSE,
                       ...) {
     # first, check if PMA is installed. 
     PMA.installed <- PackageCheck("PMA", error = FALSE)
@@ -677,22 +675,21 @@ DEmultiCCA = function(mat_list = NULL,
             pvec_mat = matrix(NA, nrow = length(variates_list), ncol = ncol(X2[[CELLTYPE]]))
             cor_coef_mat = matrix(NA, nrow = length(variates_list), ncol = ncol(X2[[CELLTYPE]]))
             
-            # calculate the correlation between each CV and each column
-            for(idx in 1:length(variates_list)){
-                ## original part 
-                pvec = apply(X = X2[[CELLTYPE]], MARGIN = 2,
-                             FUN = function(x, y){
-                                 return(cor.test(x, y)$p.value)
-                             }, 
-                             variates_list[[idx]])
-                cor_coef = apply(X = X2[[CELLTYPE]], MARGIN = 2,
-                                 FUN = cor, 
-                                 variates_list[[idx]])
-                pvec_mat[idx, ] = pvec
-                cor_coef_mat[idx, ] = cor_coef
-                colnames(pvec_mat) = colnames(cor_coef_mat) = colnames(X2[[CELLTYPE]])
-                
-            }
+            # calculate the correlation between each CV and each column (vectorized)
+            X_mat <- as.matrix(X2[[CELLTYPE]])
+            n_obs <- nrow(X_mat)
+            cor_t <- system.time({
+                for(idx in 1:length(variates_list)){
+                    y_vec <- as.vector(variates_list[[idx]])
+                    cor_coef <- cor(y_vec, X_mat)[1, ]
+                    t_stat <- cor_coef * sqrt((n_obs - 2) / (1 - cor_coef^2))
+                    pvec <- 2 * pt(-abs(t_stat), df = n_obs - 2)
+                    pvec_mat[idx, ] = pvec
+                    cor_coef_mat[idx, ] = cor_coef
+                    colnames(pvec_mat) = colnames(cor_coef_mat) = colnames(X2[[CELLTYPE]])
+                }
+            })
+            if (verbose) message("  Correlation test for ", CELLTYPE, ": ", round(cor_t["elapsed"], 2), "s")
             # print(cor_coef_mat)
             
             # We will adjust the correlation P-values for multiple testing using BH
@@ -886,17 +883,19 @@ DEmultiCCA = function(mat_list = NULL,
 #' @return return a list of vectors, and each vector contains the signature genes identified for each MultiCCA program.
 #' 
 
-get_sig_genes_DEmultiCCA = function(obj = NULL, 
-                                    k = 1, 
-                                    var_prop = NULL, 
-                                    center = T, scale = T, 
-                                    num_iter = 200, 
-                                    row_filtering_pval = 0.05, 
+get_sig_genes_DEmultiCCA = function(obj = NULL,
+                                    k = 1,
+                                    var_prop = NULL,
+                                    center = T, scale = T,
+                                    num_iter = 200,
+                                    row_filtering_pval = 0.05,
                                     var_prop_total = NULL,
-                                    perm_pval_thres = 0.05, 
-                                    ori_pval_thres = 1.666667e-06, 
-                                    cor_threshold = 0.2, 
+                                    perm_pval_thres = 0.05,
+                                    ori_pval_thres = 1.666667e-06,
+                                    cor_threshold = 0.2,
                                     collapse = T,
+                                    n_cores = 1,
+                                    verbose = FALSE,
                                     ...){
     # check if the input is valid:
     if(length(obj$program_assignment) == 0){
@@ -925,13 +924,15 @@ get_sig_genes_DEmultiCCA = function(obj = NULL,
         }
         
         # run PCApermtest for them
-        perm_res = PCApermtest(mat = cluster_mat, 
-                               k = k, 
+        perm_res = PCApermtest(mat = cluster_mat,
+                               k = k,
                                var_prop = var_prop,
                                var_prop_total = var_prop_total,
-                               center = center, scale = scale, 
-                               num_iter = num_iter, 
-                               row_filtering_pval = row_filtering_pval)
+                               center = center, scale = scale,
+                               num_iter = num_iter,
+                               row_filtering_pval = row_filtering_pval,
+                               n_cores = n_cores,
+                               verbose = verbose)
         # get the sig genes given the PCApermtest object
         sig_genes = get_sig_genes(perm_obj = perm_res, 
                                   k = k, 
