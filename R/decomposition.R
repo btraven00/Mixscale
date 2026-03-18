@@ -86,6 +86,8 @@ PCApermtest = function(mat = NULL, k = 1,
     # the permutation test
     if (verbose) message("  PCApermtest: running ", num_iter, " permutation iterations (n_cores=", n_cores, ")...")
     perm_t <- system.time({
+        # mc.set.seed=TRUE makes each forked worker advance the RNG independently,
+        # preventing workers from producing identical permutations due to shared seed state.
         iter_results <- parallel::mclapply(seq_len(num_iter), function(idx_iter) {
             null_tmp <- apply(mat, 2, sample)
             null_test <- prcomp(null_tmp, center = center, scale. = scale)
@@ -902,14 +904,21 @@ get_sig_genes_DEmultiCCA = function(obj = NULL,
         stop("The input obj is not valid. Please check.")
     }
     
-    # first run PCApermtest using the output from DEmultiCCA() for each of the cluster 
-    res_list = list()
-    
-    for(i in 1:length(obj$program_assignment)){
-        # get the members for program i
+    # Split n_cores across two levels of parallelism:
+    #   - outer: run multiple programs simultaneously
+    #   - inner: parallelize permutation iterations within each program
+    # e.g. 60 cores / 5 programs = 12 inner cores each, using all 60 cores.
+    # If n_cores <= n_programs, each program gets 1 inner core.
+    program_names <- names(obj$program_assignment)
+    n_programs    <- length(program_names)
+    n_outer       <- min(n_programs, n_cores)
+    n_inner       <- max(1L, n_cores %/% n_outer)
+    if (verbose) message("get_sig_genes_DEmultiCCA: ", n_programs, " programs, ",
+                         n_outer, " outer cores, ", n_inner, " inner cores each")
+
+    run_one_program <- function(i) {
         cluster_info = obj$program_assignment[[i]]$shared_PRTB_list
-        
-        # loop through all the cell type and get the corresponding columns
+
         cluster_mat = NULL
         for (CELLTYPE in names(cluster_info)){
             tmp_mat = obj$mat_list[[CELLTYPE]]
@@ -920,10 +929,8 @@ get_sig_genes_DEmultiCCA = function(obj = NULL,
             } else {
                 cluster_mat = cbind(cluster_mat, tmp_mat)
             }
-            rm(tmp_mat)
         }
-        
-        # run PCApermtest for them
+
         perm_res = PCApermtest(mat = cluster_mat,
                                k = k,
                                var_prop = var_prop,
@@ -931,20 +938,22 @@ get_sig_genes_DEmultiCCA = function(obj = NULL,
                                center = center, scale = scale,
                                num_iter = num_iter,
                                row_filtering_pval = row_filtering_pval,
-                               n_cores = n_cores,
+                               n_cores = n_inner,
                                verbose = verbose)
-        # get the sig genes given the PCApermtest object
-        sig_genes = get_sig_genes(perm_obj = perm_res, 
-                                  k = k, 
-                                  var_prop = var_prop, 
+        sig_genes = get_sig_genes(perm_obj = perm_res,
+                                  k = k,
+                                  var_prop = var_prop,
                                   var_prop_total = var_prop_total,
-                                  perm_pval_thres = perm_pval_thres, 
-                                  ori_pval_thres = ori_pval_thres, 
-                                  cor_threshold = cor_threshold, 
+                                  perm_pval_thres = perm_pval_thres,
+                                  ori_pval_thres = ori_pval_thres,
+                                  cor_threshold = cor_threshold,
                                   collapse = collapse)
-        res_list[[names(obj$program_assignment)[i]]] = list(sig_genes = sig_genes, 
-                                                            perm_res = perm_res)
+        list(sig_genes = sig_genes, perm_res = perm_res)
     }
+
+    res_list <- parallel::mclapply(seq_along(program_names), run_one_program,
+                                   mc.cores = n_outer, mc.set.seed = TRUE)
+    names(res_list) <- program_names
     return(res_list)
 }
 
