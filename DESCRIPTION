@@ -1,9 +1,13 @@
-Package: Mixscale 
+Package: Mixscale
 Type: Package
-Title: Quantify the perturbation heterogeneity in Perturb-seq 
+Title: Quantify the perturbation heterogeneity in Perturb-seq
 Version: 0.3.0
 RoxygenNote: 7.2.3
-Collate: 
+Imports:
+    parallel
+Suggests:
+    testthat (>= 3.0.0)
+Collate:
     'decomposition.R'
     'enrichment_test.R'
     'get_fold_change.R'
